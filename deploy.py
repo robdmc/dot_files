@@ -81,11 +81,15 @@ class Deploy(object):
         ("~/dot_files/myip", "~/bin/myip"),
         ("~/dot_files/mount_miner1.sh", "~/bin/mount_miner1.sh"),
         ("~/dot_files/unmount_miner1.sh", "~/bin/unmount_miner1.sh"),
+        # sbxt3 goes in ~/.local/bin, which is ahead of "./" on PATH (~/bin is behind it),
+        # so a file named sbxt3 planted in a sandboxed project cannot run in its place.
+        ("~/dot_files/sbxt3", "~/.local/bin/sbxt3"),
         ("~/dot_files/CLAUDE.md", "~/.claude/CLAUDE.md"),
     ]
 
     PATHS_TO_CREATE = [
         "~/bin",
+        "~/.local/bin",
         "~/.undodir",
         "~/.config",
         "~/.claude",

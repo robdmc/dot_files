@@ -1,0 +1,414 @@
+#!/bin/bash
+# sbxt3 — run T3 Code in a Docker Sandbox (sbx) for the current directory.
+#
+#   sbxt3          start t3 here in the foreground (Ctrl-C to stop); builds the sandbox if new
+#   sbxt3 build    create or refresh this directory's sandbox without starting t3:
+#                  tools, allowed hosts, and fresh copies of this Mac's Claude skills
+#   sbxt3 whitelist              list the extra hosts sandboxes may reach
+#   sbxt3 whitelist add HOST...  allow hosts (applied to this directory's sandbox right away)
+#   sbxt3 whitelist rm HOST...   revoke hosts
+#   sbxt3 whitelist edit         open the list in $EDITOR
+#   sbxt3 skills   edit which skills get copied, then copy them to this sandbox
+#   sbxt3 shell    open a shell in this directory's sandbox
+#   sbxt3 stop     stop this directory's sandbox
+#   sbxt3 rm       delete this directory's sandbox
+#   sbxt3 log      show what the sandbox's network policy allowed/blocked
+#   sbxt3 ls       list all sbxt3 sandboxes
+#
+# WHITELIST: extra hosts are kept in ~/.config/sbxt3/allowed-hosts, which this script creates
+# and maintains through "sbxt3 whitelist"; you never need to manage that file yourself. It is
+# per machine. Every sandbox is synced to it each time it starts (added hosts are allowed,
+# removed hosts are revoked). Host forms: example.com, example.com:443, *.example.com,
+# **.example.com.
+#
+# SKILLS: "sbxt3 build" copies Claude skills from this machine's ~/.claude/skills into the
+# sandbox (one way; the sandbox cannot change the originals) and builds, for Linux, any uv
+# environment a skill ships (a uv.lock). Nothing about which skills exist is hard-coded: the
+# list is ~/.config/sbxt3/skills, where "*" (the default) means every skill on this machine.
+# A new sandbox is built automatically; run "sbxt3 build" again after changing your skills.
+#
+# Each directory gets its own sandbox, named t3-<dirname>-<hash of path>.
+# The host port is picked fresh on every run (first free port from SBXT3_PORT, default 3780),
+# so several projects can run at once.
+#
+# Env: SBXT3_PORT (default 3780), SBXT3_T3_VERSION, SBXT3_NODE_VERSION.
+#
+# INSTALL: the source is ~/dot_files/sbxt3 and deploy.py copies it to ~/.local/bin/sbxt3.
+# It goes there, not ~/bin, because the shell PATH has "./" ahead of ~/bin: from ~/bin, a file
+# named sbxt3 planted in a project by its sandbox would run instead of this script.
+#
+# SECURITY MODEL: everything in the mounted directory is writable by code in the sandbox, so
+# this script trusts nothing there. It lives outside any mountable directory, never looks up
+# commands in the mounted directory, and refuses to mount directories that hold things the
+# Mac runs or trusts (home, dot-directories, anything on PATH, this script's own directory).
+set -euo pipefail
+
+# Absolute shebang and a scrubbed PATH: a relative PATH entry such as "./" would let the
+# sandbox plant ./sbx, ./curl, ./bash ... in the project and have this script run them on
+# the Mac. Only builtins are used until PATH is clean.
+DIR="$(pwd -P)"
+unset CDPATH
+_clean= ; _dropped= ; _onpath=
+IFS=: read -r -a _parts <<< "${PATH:-}"
+for _p in "${_parts[@]}"; do
+  case "$_p" in /*) ;; *) _dropped="$_dropped '${_p}'"; continue ;; esac
+  _rp=$(cd "$_p" 2>/dev/null && pwd -P) || continue
+  case "$_rp/" in "$DIR"/*) _onpath="$_rp"; continue ;; esac
+  _clean="${_clean:+$_clean:}$_p"
+done
+PATH="$_clean"; export PATH
+
+SBX_PORT=3773
+START_PORT="${SBXT3_PORT:-3780}"
+T3_VERSION="${SBXT3_T3_VERSION:-0.1.14}"
+NODE_VERSION="${SBXT3_NODE_VERSION:-v22.16.0}"
+CONF_DIR="$HOME/.config/sbxt3"
+CONF="$CONF_DIR/allowed-hosts"
+SKILLS_CONF="$CONF_DIR/skills"
+SKILLS_SRC="$HOME/.claude/skills"
+
+die()  { printf '\033[1;31msbxt3: %s\033[0m\n' "$*" >&2; exit 1; }
+warn() { printf '\033[33msbxt3: %s\033[0m\n' "$*" >&2; }
+
+# These values are pasted into commands, so only accept the expected shapes.
+_re='^[0-9]+$'
+[[ $START_PORT =~ $_re ]] && [ "$START_PORT" -ge 1024 ] && [ "$START_PORT" -le 65000 ] || die "SBXT3_PORT must be a number in 1024-65000"
+_re='^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$'
+[[ $T3_VERSION =~ $_re ]] || die "bad SBXT3_T3_VERSION: $T3_VERSION"
+_re='^v[0-9]+\.[0-9]+\.[0-9]+$'
+[[ $NODE_VERSION =~ $_re ]] || die "bad SBXT3_NODE_VERSION: $NODE_VERSION"
+
+# Name: t3-<sanitized dirname, ≤40 chars>-<6 hex chars of the full path>
+base=$(basename "$DIR" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' | tr -s '-' | sed 's/^-*//; s/-*$//' | cut -c1-40)
+base=${base%-}
+if command -v shasum >/dev/null; then hash=$(printf '%s' "$DIR" | shasum | cut -c1-6)
+else hash=$(printf '%s' "$DIR" | sha1sum | cut -c1-6); fi   # Linux without perl's shasum
+NAME="t3-${base:-dir}-${hash}"
+
+exists() { sbx ls 2>/dev/null | awk 'NR>1{print $1}' | grep -qx "$NAME"; }
+
+# under A B: true when A is B or is somewhere below B.
+under() { case "$1/" in "${2%/}"/*) return 0 ;; esac; return 1; }
+
+# Refuse directories that would give the sandbox write access to things the Mac runs or trusts.
+check_dir() {
+  local home self p
+  home=$(cd "$HOME" && pwd -P)
+  [ -O "$DIR" ] || die "refusing to mount $DIR: you do not own it"
+  if under "$home" "$DIR"; then die "refusing to mount $DIR: it contains your home directory"; fi
+  case "$DIR" in
+    "$home"/dot_files|"$home"/dot_files/*)
+      die "refusing to mount $DIR: it holds this script's source and your shell startup files" ;;
+    "$home"/.*|"$home"/Library|"$home"/Library/*)
+      die "refusing to mount $DIR: dot-directories and ~/Library hold credentials, config and programs" ;;
+    /tmp|/private/tmp|/var/tmp|/private/var/tmp|/private/var|/private|/Volumes|/Applications|/Library|/System)
+      die "refusing to mount $DIR: too broad; cd into a project directory" ;;
+  esac
+  self="$0"
+  while [ -L "$self" ]; do
+    p=$(readlink "$self"); case "$p" in /*) self="$p" ;; *) self="$(dirname "$self")/$p" ;; esac
+  done
+  self=$(cd "$(dirname "$self")" && pwd -P)
+  if under "$self" "$DIR"; then die "refusing to mount $DIR: it contains this script ($self)"; fi
+  if [ -n "$_onpath" ]; then die "refusing to mount $DIR: it contains $_onpath, which is on your PATH"; fi
+}
+
+# An existing sandbox with our name must really be the one for this directory.
+check_sandbox() {
+  local ws
+  ws=$(sbx inspect "$NAME" 2>/dev/null | sed -n 's/^ *Workspace: *//p')
+  [ "$ws" = "$DIR" ] || die "sandbox $NAME exists but its workspace is '${ws}', not $DIR"
+}
+
+ensure_conf() {
+  [ -e "$CONF" ] && return 0
+  mkdir -p "$CONF_DIR"
+  cat > "$CONF" <<'EOF'
+# sbxt3 extra allowed hosts — one per line. Maintained by:  sbxt3 whitelist [add|rm|edit]
+#
+# These are allowed IN ADDITION to sbx's built-in list (AI providers, GitHub, package
+# registries ...; see: sbx policy ls --wide). Everything else stays blocked.
+# This file is the single source of truth: removing a line revokes the host at next start.
+#
+# Forms:   example.com        exact host, any port
+#          example.com:443    exact host, one port
+#          *.example.com      one subdomain level
+#          **.example.com     any depth of subdomain
+#
+# Anything allowed here is a place code in the sandbox can send your files. Prefer exact hosts.
+
+EOF
+}
+
+# Die unless $1 is an acceptable host pattern. $2 says where it came from, for the message.
+valid_host() {
+  case "$1" in
+    -*|'*'|'**'|'*:'*|'**:'*|'*.*'|'**.*') die "$2: refusing '$1' (allows everything, or is not a host)" ;;
+    *[!]A-Za-z0-9.*?:/_[!-]*|'')           die "$2: '$1' is not a valid host pattern" ;;
+  esac
+}
+
+wanted_hosts() {
+  local h
+  [ -f "$CONF" ] && [ ! -L "$CONF" ] && [ -O "$CONF" ] || die "$CONF must be a regular file you own"
+  sed 's/#.*//' "$CONF" | tr -d ' \t\r' | { grep -v '^$' || true; } | sort -u | while IFS= read -r h; do
+    valid_host "$h" "$CONF"
+    printf '%s\n' "$h"
+  done
+}
+
+# sbxt3 whitelist [ls|add HOST...|rm HOST...|edit]
+whitelist() {
+  local sub="${1:-ls}" h cur tmp changed=
+  [ $# -eq 0 ] || shift
+  ensure_conf
+  cur=$(wanted_hosts)
+  case "$sub" in
+    ls|list)
+      if [ -n "$cur" ]; then printf '%s\n' "$cur"; else echo "(no extra hosts; add one with: sbxt3 whitelist add example.com)"; fi
+      return 0 ;;
+    add)
+      [ $# -gt 0 ] || die "usage: sbxt3 whitelist add HOST..."
+      for h in "$@"; do valid_host "$h" "whitelist add"; done   # all or nothing
+      [ -z "$(tail -c1 "$CONF")" ] || echo >> "$CONF"
+      for h in "$@"; do
+        if printf '%s\n' "$cur" | grep -qxF -- "$h"; then echo "sbxt3: $h is already on the whitelist"; continue; fi
+        printf '%s\n' "$h" >> "$CONF"; cur=$(printf '%s\n%s' "$cur" "$h"); changed=1
+        echo "sbxt3: added $h to the whitelist"
+      done ;;
+    rm|remove)
+      [ $# -gt 0 ] || die "usage: sbxt3 whitelist rm HOST..."
+      for h in "$@"; do
+        if ! printf '%s\n' "$cur" | grep -qxF -- "$h"; then echo "sbxt3: $h is not on the whitelist"; continue; fi
+        tmp=$(mktemp "$CONF_DIR/.allowed-hosts.XXXXXX")
+        awk -v h="$h" '{ l=$0; sub(/#.*/,"",l); gsub(/[ \t\r]/,"",l); if (l != h) print }' "$CONF" > "$tmp"
+        cat "$tmp" > "$CONF"; rm -f "$tmp"
+        cur=$(printf '%s\n' "$cur" | { grep -vxF -- "$h" || true; }); changed=1
+        echo "sbxt3: removed $h from the whitelist"
+      done ;;
+    edit) ${EDITOR:-vi} "$CONF"; wanted_hosts >/dev/null; changed=1 ;;
+    *) die "usage: sbxt3 whitelist [ls | add HOST... | rm HOST... | edit]" ;;
+  esac
+  [ -n "$changed" ] || return 0
+  if exists; then sync_hosts; echo "sbxt3: applied to $NAME; other sandboxes pick it up when they next start"
+  else echo "sbxt3: saved; sandboxes pick it up when they start"; fi
+}
+
+# Make this sandbox's own allow rules equal to the file.
+sync_hosts() {
+  local wanted current h
+  command -v jq >/dev/null || die "jq is required"
+  ensure_conf
+  wanted=$(wanted_hosts)
+  current=$(sbx policy ls "$NAME" --source local --type network --decision allow --created-via added --json \
+    | jq -r --arg s "sandbox:$NAME" '.rules[]? | select(.scope==$s) | .resources[]' | sort -u)
+  comm -23 <(printf '%s\n' "$current") <(printf '%s\n' "$wanted") | while IFS= read -r h; do
+    [ -n "$h" ] || continue
+    sbx policy rm network --sandbox "$NAME" --resource "$h" --force >/dev/null && echo "sbxt3: revoked $h"
+  done
+  comm -13 <(printf '%s\n' "$current") <(printf '%s\n' "$wanted") | while IFS= read -r h; do
+    [ -n "$h" ] || continue
+    sbx policy allow network "$h" --sandbox "$NAME" >/dev/null && echo "sbxt3: allowed $h"
+  done
+}
+
+ensure_skills_conf() {
+  [ -e "$SKILLS_CONF" ] && return 0
+  mkdir -p "$CONF_DIR"
+  cat > "$SKILLS_CONF" <<'EOF'
+# sbxt3 skills — which Claude skills "sbxt3 build" copies into a sandbox. Edit with: sbxt3 skills
+#
+#   *        every skill in ~/.claude/skills on this machine (the default)
+#   name     just that skill; list one per line (and remove the * line) to copy only some
+#
+# Any uv environment a skill ships (uv.lock) is built for Linux inside the sandbox. Each
+# sandbox has its own copies and environments, so big environments cost disk per sandbox.
+
+*
+EOF
+}
+
+# Print the skill names to copy, one per line.
+wanted_skills() {
+  local s d
+  [ -f "$SKILLS_CONF" ] && [ ! -L "$SKILLS_CONF" ] && [ -O "$SKILLS_CONF" ] || die "$SKILLS_CONF must be a regular file you own"
+  sed 's/#.*//' "$SKILLS_CONF" | tr -d ' \t\r' | { grep -v '^$' || true; } | while IFS= read -r s; do
+    if [ "$s" = '*' ]; then
+      for d in "$SKILLS_SRC"/*/; do
+        s=$(basename "$d")
+        case "$s" in .*|-*|*[!A-Za-z0-9._-]*) continue ;; esac
+        [ -f "$d/SKILL.md" ] && printf '%s\n' "$s"
+      done
+      continue
+    fi
+    case "$s" in .*|-*|*[!A-Za-z0-9._-]*) die "$SKILLS_CONF: '$s' is not a valid skill name" ;; esac
+    printf '%s\n' "$s"
+  done | sort -u
+}
+
+# Copy the listed skills Mac -> sandbox and build their uv environments there.
+sync_skills() {
+  local wanted s src stage n=0
+  ensure_skills_conf
+  wanted=$(wanted_skills)
+
+  # The sandbox must have been created with its own writable skills directory (--skills=off).
+  if ! sbx exec "$NAME" bash -c 'mkdir -p "$HOME/.claude/skills" 2>/dev/null && [ -w "$HOME/.claude/skills" ]'; then
+    [ -z "$wanted" ] || warn "skills not copied: this sandbox predates skills support. Recreate it with: sbxt3 rm && sbxt3"
+    return 0
+  fi
+
+  # Stage clean copies on the Mac. Environments and caches are left out: Mac builds do not
+  # run on Linux, so they are rebuilt inside the sandbox.
+  stage=$(mktemp -d "${TMPDIR:-/tmp}/sbxt3-skills.XXXXXX")
+  for s in $wanted; do
+    if [ ! -f "$SKILLS_SRC/$s/SKILL.md" ]; then warn "skill '$s' not found in $SKILLS_SRC; skipped"; continue; fi
+    src=$(cd "$SKILLS_SRC/$s" && pwd -P)
+    mkdir "$stage/$s"
+    COPYFILE_DISABLE=1 tar -C "$src" --exclude .venv --exclude __pycache__ --exclude .pytest_cache \
+        --exclude node_modules --exclude .git -cf - . | tar -xf - -C "$stage/$s"
+    touch "$stage/$s/.sbxt3-copied"
+    n=$((n + 1))
+  done
+
+  # One stream into the sandbox. There: drop skills we copied before that are no longer
+  # listed, replace the files of the rest (keeping environments already built), build envs.
+  # shellcheck disable=SC2086
+  COPYFILE_DISABLE=1 tar -C "$stage" -cf - . | sbx exec -i "$NAME" bash -c '
+    set -eo pipefail
+    cd "$HOME/.claude/skills"
+    for m in */.sbxt3-copied; do
+      [ -e "$m" ] || continue
+      d=${m%/.sbxt3-copied}; keep=
+      for w in "$@"; do [ "$w" = "$d" ] && keep=1; done
+      if [ -n "$keep" ]; then find "$d" -name .venv -prune -o ! -type d -print0 | xargs -0 -r rm -f
+      else rm -rf -- "$d"; echo "sbxt3: removed skill $d"; fi
+    done
+    tar -xf - -C .
+    for m in */.sbxt3-copied; do
+      [ -e "$m" ] || continue
+      d=${m%/.sbxt3-copied}
+      find "$d" -maxdepth 3 -name uv.lock -not -path "*/.venv/*" | while IFS= read -r l; do
+        p=$(dirname "$l")
+        [ -d "$p/.venv" ] || echo "sbxt3: building Python environment for $d (first time only)"
+        uv sync --project "$p" --frozen --quiet || echo "sbxt3: WARNING: environment for $d failed to build" >&2
+      done
+    done' _ $wanted || warn "copying skills into the sandbox failed"
+  rm -rf "$stage"
+  echo "sbxt3: $n skills copied into the sandbox"
+}
+
+# Create the sandbox if needed and bring it up to date. $1 = yes to (re)copy skills.
+build() {
+  local with_skills="$1"
+  check_dir
+  [ -z "$_dropped" ] || warn "ignored unsafe PATH entries:$_dropped (files planted in this directory could otherwise run as commands)"
+
+  if exists; then
+    check_sandbox
+  else
+    echo "sbxt3: creating sandbox $NAME for $DIR"
+    sbx create --skills=off --name "$NAME" claude "$DIR"
+    with_skills=yes
+  fi
+
+  sync_hosts
+
+  # Provision (idempotent). Image is Debian and already ships uv, git, python3, curl, claude.
+  sbx exec "$NAME" bash -c "
+    set -eo pipefail
+    if ! command -v node >/dev/null; then
+      case \$(uname -m) in
+        aarch64|arm64) arch=arm64 ;;
+        x86_64|amd64)  arch=x64 ;;
+        *) echo \"unsupported arch: \$(uname -m)\" >&2; exit 1 ;;
+      esac
+      curl -fsSL https://nodejs.org/dist/${NODE_VERSION}/node-${NODE_VERSION}-linux-\${arch}.tar.gz \\
+        | sudo tar -xz -C /usr/local --strip-components=1
+    fi
+    t3 --version 2>/dev/null | grep -qwF ${T3_VERSION} || sudo npm install -g --silent t3@${T3_VERSION}
+  "
+
+  # t3 calls systemd-inhibit to keep the machine awake while agents work. The image has no
+  # systemd, so t3 logs a long warning every 10 seconds. Give it a stand-in that skips the
+  # options and just runs the command it was handed (it cannot stop the host sleeping anyway).
+  sbx exec "$NAME" bash -c 'command -v systemd-inhibit >/dev/null || {
+    sudo tee /usr/local/bin/systemd-inhibit >/dev/null <<"EOF"
+#!/bin/sh
+# sbxt3 stand-in for systemd-inhibit: no systemd in this sandbox.
+while [ $# -gt 0 ]; do case "$1" in --*) shift ;; *) break ;; esac; done
+exec "$@"
+EOF
+    sudo chmod 755 /usr/local/bin/systemd-inhibit; }'
+
+  [ "$with_skills" != yes ] || sync_skills
+
+  # t3's "add project" picker opens in the sandbox user's home, where the project is not
+  # visible (it is mounted at its Mac path). Put a shortcut to it there, named after the
+  # project, and drop the image's empty ~/workspace placeholder. The path is passed as an
+  # argument, not pasted.
+  sbx exec "$NAME" bash -c 'rmdir "$HOME/workspace" 2>/dev/null; ln -sfn "$1" "$HOME/$(basename "$1")"' _ "$DIR"
+}
+
+# Fail early, with the fix, if a tool this script needs is missing (jq, curl and lsof are
+# not on every Linux install).
+preflight() {
+  local c missing=
+  for c in sbx jq curl lsof tar awk sed comm mktemp; do command -v "$c" >/dev/null || missing="$missing $c"; done
+  [ -z "$missing" ] || die "missing required tools:$missing  (Ubuntu: sudo apt install jq curl lsof; sbx: see docs.docker.com/ai/sandboxes)"
+}
+case "${1:-up}" in -h|--help|help) ;; *) preflight ;; esac
+
+case "${1:-up}" in
+  shell) exists || die "no sandbox for $DIR"; check_sandbox; exec sbx exec -it -w "$DIR" "$NAME" bash ;;
+  stop)  exists || die "no sandbox for $DIR"; exec sbx stop "$NAME" ;;
+  rm)    exists || die "no sandbox for $DIR"; sbx stop "$NAME" >/dev/null 2>&1 || true; exec sbx rm "$NAME" ;;
+  log)   exists || die "no sandbox for $DIR"; exec sbx policy log "$NAME" ;;
+  ls)    sbx ls | awk 'NR==1 || $1 ~ /^t3-/'; exit 0 ;;
+  whitelist) shift; whitelist "$@"; exit 0 ;;
+  skills) ensure_skills_conf; ${EDITOR:-vi} "$SKILLS_CONF"
+         if exists; then check_sandbox; sync_skills; else wanted_skills >/dev/null; echo "sbxt3: saved; applies when a sandbox starts"; fi
+         exit 0 ;;
+  build) build yes; echo "sbxt3: $NAME is built; run sbxt3 to start t3"; exit 0 ;;
+  up)    ;;
+  -h|--help|help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+  *)     die "usage: sbxt3 [up|build|whitelist|skills|shell|stop|rm|log|ls]" ;;
+esac
+
+# A new sandbox gets the full build (skills included); an existing one is only checked, so
+# starting stays quick. Run "sbxt3 build" to refresh skills.
+build no
+
+# Pick the first free host port.
+HOST_PORT=$START_PORT
+while lsof -nP -iTCP:"$HOST_PORT" -sTCP:LISTEN >/dev/null 2>&1; do
+  HOST_PORT=$((HOST_PORT + 1))
+  [ "$HOST_PORT" -lt $((START_PORT + 100)) ] || die "no free port in ${START_PORT}-$((START_PORT + 99))"
+done
+
+# Drop whatever host port an earlier run left published.
+sbx port unpublish "$NAME" "$SBX_PORT" >/dev/null 2>&1 || true
+
+# Once t3 is listening inside the sandbox: publish it to the Mac (loopback only), then print a
+# pairing link. (t3's own banner shows the sandbox-internal address, which you can ignore.)
+(
+  red() { printf '\r\n\033[1;31m>>> %s\033[0m\r\n\r\n' "$*" >&2; }
+  up=
+  for _ in $(seq 1 60); do
+    if sbx exec "$NAME" curl -sf -o /dev/null "http://127.0.0.1:${SBX_PORT}/" 2>/dev/null; then up=1; break; fi
+    sleep 1
+  done
+  [ -n "$up" ] || { red "t3 did not start inside the sandbox within 60s; no pairing link"; exit 0; }
+
+  sbx port publish "$NAME" "127.0.0.1:${HOST_PORT}:${SBX_PORT}" >/dev/null \
+    || { red "could not publish port ${HOST_PORT}"; exit 0; }
+  curl -sf -o /dev/null "http://127.0.0.1:${HOST_PORT}/" \
+    || { red "published port ${HOST_PORT} but this machine cannot reach t3 there"; exit 0; }
+
+  # The token comes from inside the sandbox: keep only token characters before printing it.
+  TOKEN=$(sbx exec "$NAME" t3 pair 2>/dev/null | sed -n 's/^Token: //p' | head -1 | tr -cd 'A-Za-z0-9_-' || true)
+  [ -n "$TOKEN" ] || { red "t3 is up but \"t3 pair\" returned no token; run: sbx exec $NAME t3 pair"; exit 0; }
+  printf '\r\n\033[1m>>> %s\r\n>>> Open: http://127.0.0.1:%s/pair#token=%s\033[0m\r\n\r\n' "$NAME" "$HOST_PORT" "$TOKEN"
+) &
+
+exec sbx exec -it -w "$DIR" "$NAME" t3 serve --host 0.0.0.0 --port "$SBX_PORT" "$DIR"
